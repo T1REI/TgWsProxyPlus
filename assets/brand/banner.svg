@@ -1,9 +1,18 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="360" viewBox="0 0 1280 360" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="316" viewBox="0 0 1280 316" role="img" aria-labelledby="title desc">
   <title id="title">TgWsProxy+</title>
-  <desc id="desc">Локальный прокси для Telegram Desktop</desc>
-  <rect width="1280" height="360" rx="12" fill="#0d191d"/>
-  <text x="72" y="145" fill="#eef3f3" font-family="Segoe UI,Arial,sans-serif" font-size="68" font-weight="600" letter-spacing="-2">TgWsProxy<tspan fill="#cedddd">+</tspan></text>
-  <text x="76" y="202" fill="#9baaad" font-family="Segoe UI,Arial,sans-serif" font-size="25">Локальный прокси для Telegram Desktop</text>
-  <path d="M76 254h1128" stroke="#253337"/>
-  <text x="76" y="295" fill="#9baaad" font-family="Segoe UI,Arial,sans-serif" font-size="17">Windows · MTProto · WebSocket · HTTP/2</text>
+  <desc id="desc">Локальный MTProto-прокси для Telegram Desktop</desc>
+  <rect width="1280" height="316" fill="#0e0e0e"/>
+  <g fill="#fafafa" font-family="Segoe UI,Arial,sans-serif">
+    <text x="62" y="155" font-size="92" font-weight="600" letter-spacing="-4">TgWsProxy+</text>
+    <text x="67" y="217" font-size="26" fill="#bcbcbc">Локальный MTProto-прокси для Telegram Desktop</text>
+  </g>
+  <defs>
+    <path id="signal" d="M0 0h56l14 -13 14 26 15 -53 17 80 17 -97 17 114 16 -75 15 26 11 -8H240" fill="none" stroke="#fff" stroke-width="4" stroke-dasharray="2 6"/>
+  </defs>
+  <g transform="translate(758 158)">
+    <use href="#signal" opacity="0.32" transform="translate(0 -28)"/>
+    <use href="#signal"/>
+    <use href="#signal" opacity="0.32" transform="translate(0 28)"/>
+    <path d="M263 -58l58 58-58 58M351 0h113M407 -56V56" fill="none" stroke="#fafafa" stroke-width="25"/>
+  </g>
 </svg>

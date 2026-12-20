@@ -209,6 +209,11 @@ pub async fn download(network: &Network, asset: &Asset, directory: &Path) -> Res
         .digest
         .as_deref()
         .context("release asset has no SHA-256 digest")?;
+    std::fs::create_dir_all(directory)?;
+    let probe = directory.join(format!(".tgws-write-{}", hex(&random::<8>()?)));
+    std::fs::File::create_new(&probe)
+        .context("cannot write to the application directory; update manually")?;
+    std::fs::remove_file(probe).context("cannot remove files in the application directory")?;
     timeout(Duration::from_secs(240), async {
         let mut url = asset.browser_download_url.clone();
         for redirects in 0..=5 {
@@ -248,18 +253,15 @@ pub async fn download(network: &Network, asset: &Asset, directory: &Path) -> Res
             if cfg!(windows) {
                 verify_executable(&response.body, std::env::consts::ARCH)?;
             }
-            std::fs::create_dir_all(directory)?;
             let path = directory.join(format!("TgWsProxyPlus-update-{}.exe", hex(&random::<8>()?)));
+            let mut file = std::fs::File::create_new(&path)?;
             let result = (|| -> Result<()> {
                 use std::io::Write;
-                let mut file = std::fs::OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .open(&path)?;
                 file.write_all(&response.body)?;
                 file.sync_all()?;
                 Ok(())
             })();
+            drop(file);
             if let Err(error) = result {
                 let _ = std::fs::remove_file(&path);
                 return Err(error);

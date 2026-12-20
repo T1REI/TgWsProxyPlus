@@ -12,7 +12,10 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+mod history;
+pub(crate) use history::History;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 pub enum Kind {
     Direct,
     Worker,
@@ -33,7 +36,7 @@ impl Kind {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct Route {
     pub dc: u16,
     pub media: bool,
@@ -57,11 +60,28 @@ struct Entry {
     touched: Instant,
 }
 
+impl Entry {
+    fn cost(&self) -> u64 {
+        let transfer = if self.route.media && self.kib_s > 0 {
+            256_000 / self.kib_s
+        } else {
+            0
+        };
+        self.connect_ms.max(1)
+            + self.first_ms.min(2000) / 4
+            + transfer
+            + self.errors * 500 / (self.errors + self.successes).max(1)
+    }
+}
+
 #[derive(Default)]
 pub struct Metrics(Mutex<Vec<Entry>>);
 
 #[derive(serde::Serialize)]
 pub struct RouteSnapshot {
+    test: bool,
+    kib_s: u64,
+    retry_secs: u64,
     dc: u16,
     media: bool,
     kind: &'static str,
@@ -91,6 +111,13 @@ impl Metrics {
                 entries
                     .iter()
                     .map(|e| RouteSnapshot {
+                        test: e.route.test,
+                        kib_s: e.kib_s,
+                        retry_secs: e
+                            .retry
+                            .saturating_duration_since(Instant::now())
+                            .as_millis()
+                            .div_ceil(1000) as u64,
                         dc: e.route.dc,
                         media: e.route.media,
                         kind: e.route.kind.name(),
@@ -155,17 +182,22 @@ impl Metrics {
     }
 
     pub fn failed(&self, route: &Route) {
+        self.failed_with_delay(route, Duration::ZERO);
+    }
+
+    pub(crate) fn failed_with_delay(&self, route: &Route, minimum: Duration) {
         self.update(route, |e| {
             e.errors += 1;
             e.failures = (e.failures + 1).min(6);
-            e.retry = Instant::now() + Duration::from_secs((1 << e.failures).min(60));
+            let backoff = Duration::from_secs((1 << e.failures).min(60));
+            e.retry = e.retry.max(Instant::now() + minimum.max(backoff));
         });
     }
 
     pub fn known(&self, route: &Route) -> bool {
         self.0
             .lock()
-            .is_ok_and(|entries| entries.iter().any(|e| e.route == *route && e.successes > 0))
+            .is_ok_and(|entries| entries.iter().any(|e| e.route == *route))
     }
 
     pub fn score(&self, route: &Route) -> Option<u64> {
@@ -185,18 +217,7 @@ impl Metrics {
         if Instant::now() < e.retry {
             return None;
         }
-        let transfer = if route.media && e.kib_s > 0 {
-            256_000 / e.kib_s.max(1)
-        } else {
-            0
-        };
-        Some(
-            e.connect_ms.max(1)
-                + e.first_ms.min(2000) / 4
-                + transfer
-                + u64::from(e.active) * 25
-                + e.errors * 500 / (e.errors + e.successes).max(1),
-        )
+        Some(e.cost() + u64::from(e.active) * 25)
     }
 
     pub fn observe(self: &Arc<Self>, route: Route, inner: Stream, started: Instant) -> Stream {
@@ -339,9 +360,10 @@ pub async fn race<'a, T: 'a>(
 ) -> Result<T> {
     let mut waiting = attempts.into_iter();
     let mut running = FuturesUnordered::new();
-    if let Some(first) = waiting.next() {
-        running.push(first);
-    }
+    let Some(first) = waiting.next() else {
+        bail!("no available routes; retry after cooldown");
+    };
+    running.push(first);
     let timer = sleep(delay);
     tokio::pin!(timer);
     let mut exhausted = false;

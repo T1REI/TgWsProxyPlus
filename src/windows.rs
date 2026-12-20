@@ -203,7 +203,8 @@ struct Ui {
     icon: HICON,
     brush: HBRUSH,
     webview: Rc<RefCell<webview::State>>,
-    telegram: telegram::Launcher,
+    telegram: Option<telegram::Launcher>,
+    opening: Option<Instant>,
     update_busy: Cell<bool>,
     prompted_version: Option<String>,
     update_status: String,
@@ -231,7 +232,8 @@ impl Ui {
             icon: null_mut(),
             brush: null_mut(),
             webview: Rc::new(RefCell::new(webview::State::Empty)),
-            telegram: telegram::Launcher::new(),
+            telegram: None,
+            opening: None,
             update_busy: Cell::new(false),
             prompted_version: None,
             update_status: String::new(),
@@ -278,6 +280,7 @@ impl Ui {
         let worker_metrics = metrics.clone();
         let stats = std::sync::Arc::new(Stats::default());
         let worker_stats = stats.clone();
+        let profile = self.path.clone();
         let thread = thread::Builder::new().name("proxy".into()).spawn(move || {
             let result = (|| -> Result<()> {
                 let runtime = tokio::runtime::Builder::new_current_thread()
@@ -302,7 +305,7 @@ impl Ui {
                             format!("{}:{}", routing.config.host, routing.config.port),
                         ),
                     );
-                    server::serve(listener, routing, async {
+                    server::serve_with_profile(listener, routing, &profile, async {
                         let _ = stopped.await;
                     })
                     .await
@@ -347,6 +350,7 @@ impl Ui {
         Ok(())
     }
     fn show(&mut self) -> Result<()> {
+        self.opening = Some(Instant::now());
         unsafe {
             ShowWindow(self.hwnd, SW_RESTORE);
             SetForegroundWindow(self.hwnd);
@@ -409,6 +413,7 @@ impl Ui {
         }
         serde_json::json!({ "version": tg_ws_proxy_plus::VERSION, "config": self.config,
             "ready": self.ready, "status": self.status, "uptime": self.started.elapsed().as_secs(),
+            "generation": self.generation, "elapsed_ms": self.started.elapsed().as_millis() as u64,
             "stats": stats, "routes": routes, "system_dark": Self::system_dark(),
             "system_language": if unsafe { GetUserDefaultUILanguage() & 0x03ff == 0x19 } { "ru" } else { "en" },
             "diagnostics": self.diagnostics, "diagnosing": self.diagnosing, "update_status": self.update_status, "review": review_build() })
@@ -499,7 +504,9 @@ impl Ui {
                 {
                     self.last_click = Some(Instant::now());
                     let started = Instant::now();
-                    self.telegram.open()?;
+                    self.telegram
+                        .get_or_insert_with(telegram::Launcher::new)
+                        .open()?;
                     log::debug!(
                         "Telegram launch dispatched in {} ms",
                         started.elapsed().as_millis()
@@ -535,7 +542,15 @@ impl Ui {
     }
     fn invoke(&mut self, request: Request) -> Result<serde_json::Value> {
         match request.command.as_str() {
-            "state" => return Ok(self.snapshot()),
+            "state" => {
+                if let Some(started) = self.opening.take() {
+                    log::debug!(
+                        "WebView2 requested initial state in {} ms",
+                        started.elapsed().as_millis()
+                    );
+                }
+                return Ok(self.snapshot());
+            }
             "save" => {
                 self.save(request.data)?;
                 return Ok(self.snapshot());
@@ -662,6 +677,10 @@ impl Ui {
         while let Ok(event) = self.receiver.try_recv() {
             match event {
                 Event::Status(generation, address) if generation == self.generation => {
+                    log::debug!(
+                        "Proxy listener ready in {} ms",
+                        self.started.elapsed().as_millis()
+                    );
                     self.ready = true;
                     self.status = address;
                     if let Some(path) = self.update_ready.take()
@@ -853,7 +872,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         };
         match msg {
             WM_TIMER => {
-                if w == 1002
+                if w == 1003 {
+                    KillTimer(hwnd, 1003);
+                }
+                if matches!(w, 1002 | 1003)
                     && !review_build()
                     && ui.config.check_updates
                     && let Err(error) = ui.check_updates(false)
@@ -1005,7 +1027,7 @@ pub fn run(
             LR_DEFAULTCOLOR,
         ) as HICON;
         ensure!(!icon.is_null(), "cannot load application icon resource");
-        let brush = CreateSolidBrush(0x001d190d);
+        let brush = CreateSolidBrush(0x000e0e0e);
         let class = wide(CLASS);
         let wc = WNDCLASSW {
             lpfnWndProc: Some(window_proc),
@@ -1062,7 +1084,15 @@ pub fn run(
         tray.uID = 1;
         tray.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         tray.uCallbackMessage = TRAY;
-        tray.hIcon = icon;
+        let tray_icon = LoadImageW(
+            module,
+            std::ptr::without_provenance::<u16>(1),
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_DEFAULTCOLOR,
+        ) as HICON;
+        tray.hIcon = if tray_icon.is_null() { icon } else { tray_icon };
         let tip = wide("TgWsProxy+ · ЛКМ: Telegram · ПКМ: меню");
         tray.szTip[..tip.len()].copy_from_slice(&tip);
         ensure!(
@@ -1077,10 +1107,7 @@ pub fn run(
         SetTimer(hwnd, 1001, 1000, None);
         if !review_build() {
             SetTimer(hwnd, 1002, 6 * 60 * 60 * 1000, None);
-            let should_check = ui.borrow().config.check_updates;
-            if should_check && let Err(error) = ui.borrow_mut().check_updates(false) {
-                log::warn!("update worker: {error:#}");
-            }
+            SetTimer(hwnd, 1003, 15_000, None);
         }
         let mut msg: MSG = zeroed();
         loop {
@@ -1096,12 +1123,16 @@ pub fn run(
         }
         KillTimer(hwnd, 1001);
         KillTimer(hwnd, 1002);
+        KillTimer(hwnd, 1003);
         ui.borrow_mut().proxy.take();
         *ui.borrow().webview.borrow_mut() = webview::State::Empty;
         Shell_NotifyIconW(NIM_DELETE, &tray);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         DestroyWindow(hwnd);
         DestroyMenu(ui.borrow().menu);
+        if !tray_icon.is_null() {
+            DestroyIcon(tray_icon);
+        }
         DestroyIcon(icon);
         DeleteObject(brush);
         Ok(())
@@ -1141,7 +1172,7 @@ mod tests {
             assert!(!hwnd.is_null());
             ui.borrow_mut().hwnd = hwnd;
             let opens = Rc::new(Cell::new(0));
-            ui.borrow_mut().telegram = telegram::Launcher::recording(opens.clone());
+            ui.borrow_mut().telegram = Some(telegram::Launcher::recording(opens.clone()));
             for borrowed in [false, true] {
                 for (message, parameter) in [(WM_SYSCOMMAND, SC_CLOSE as usize), (WM_CLOSE, 0)] {
                     ShowWindow(hwnd, SW_SHOWNOACTIVATE);

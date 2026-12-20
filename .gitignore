@@ -9,6 +9,7 @@
 *.log.*
 *.portable
 /config.json
+*.routes.json
 /upstream/
 /.*/
 !/.cargo/

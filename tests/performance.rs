@@ -31,6 +31,24 @@ impl Drop for Active {
 }
 
 #[tokio::test]
+async fn empty_primary_queue_does_not_delay_fallback() {
+    let fallback = async { Ok(42) }.boxed();
+    let selection = performance::race_with_fallback(
+        [],
+        Duration::from_secs(5),
+        Duration::from_secs(8),
+        Some(fallback),
+    );
+    assert_eq!(
+        timeout(Duration::from_millis(100), selection)
+            .await
+            .unwrap()
+            .unwrap(),
+        42
+    );
+}
+
+#[tokio::test]
 async fn races_are_staggered_bounded_and_losers_are_cancelled() {
     let active = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));

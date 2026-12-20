@@ -109,6 +109,42 @@ fn screenshot(ui: &RefCell<Ui>, name: &str) {
     assert!(path.metadata().unwrap().len() > 1024);
 }
 
+fn verify_traffic(ui: &RefCell<Ui>) {
+    let mut state = ui.borrow().snapshot();
+    let mut down = 0u64;
+    let mut up = 0u64;
+    state["generation"] = 100.into();
+    state["stats"]["active"] = 3.into();
+    for second in 0..=48u64 {
+        if second > 0 {
+            down += [24, 110, 345, 384, 210, 70, 15, 2][second as usize % 8] * 1024;
+            up += [8, 46, 87, 22, 4][second as usize % 5] * 1024;
+        }
+        state["stats"]["down"] = down.into();
+        state["stats"]["up"] = up.into();
+        state["elapsed_ms"] = (second * 1000).into();
+        state["uptime"] = second.into();
+        let owner = ui.borrow();
+        let view = owner.webview.borrow();
+        let webview::State::Ready(browser) = &*view else {
+            panic!("missing WebView")
+        };
+        browser
+            .send(&serde_json::json!({"event":"state","data":state}))
+            .unwrap();
+    }
+    until(
+        ui,
+        "document.querySelector('.flow strong').textContent.includes('24.0 KiB') && document.querySelector('.flow:last-child strong').textContent.includes('22.0 KiB') && document.querySelector('.flow svg').textContent.includes('#')",
+    );
+    screenshot(ui, "traffic-demo.png");
+    ui.borrow().publish();
+    until(
+        ui,
+        "document.querySelector('.flow strong').textContent.includes('—') && !document.querySelector('.flow svg').textContent.trim()",
+    );
+}
+
 #[test]
 #[ignore = "requires installed system WebView2 Runtime and a Windows desktop"]
 fn system_webview_renders_and_saves_without_restarting_for_theme() {
@@ -137,7 +173,7 @@ fn system_webview_renders_and_saves_without_restarting_for_theme() {
         let ui = RefCell::new(Ui::new(config, path.clone(), None));
         let module = GetModuleHandleW(null());
         let class = wide(format!("TgWsProxyPlusWebViewTest{}", std::process::id()));
-        let brush = CreateSolidBrush(0x001d190d);
+        let brush = CreateSolidBrush(0x000e0e0e);
         let wc = WNDCLASSW {
             lpfnWndProc: Some(window_proc),
             hInstance: module,
@@ -163,6 +199,7 @@ fn system_webview_renders_and_saves_without_restarting_for_theme() {
         assert!(!hwnd.is_null());
         ui.borrow_mut().hwnd = hwnd;
         ui.borrow_mut().start().unwrap();
+        assert!(ui.borrow().telegram.is_none());
         assert!(matches!(
             *ui.borrow().webview.borrow(),
             webview::State::Empty
@@ -195,6 +232,7 @@ fn system_webview_renders_and_saves_without_restarting_for_theme() {
             serde_json::json!({"ready_ms": ready_ms,"page":paints})
         );
         screenshot(&ui, "overview.png");
+        verify_traffic(&ui);
         assert_eq!(
             evaluate(
                 &ui,

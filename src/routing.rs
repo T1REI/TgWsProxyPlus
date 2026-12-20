@@ -126,6 +126,7 @@ pub struct Routing {
     pub pool: Arc<Pool>,
     pub domains: Mutex<Domains>,
     pub metrics: Arc<Metrics>,
+    pub(crate) history: performance::History,
     lanes: LanePool,
     memory: Arc<Semaphore>,
     selections: AtomicU64,
@@ -141,6 +142,7 @@ impl Routing {
             network,
             stats,
             metrics: Arc::new(Metrics::default()),
+            history: performance::History::default(),
             lanes: LanePool::default(),
             memory: Arc::new(Semaphore::new(32 * 1024 * 1024)),
             selections: AtomicU64::new(0),
@@ -192,6 +194,8 @@ impl Routing {
                 let score = self.metrics.score(&route)?;
                 let offset = if self.metrics.known(&route) {
                     0
+                } else if let Some(cost) = self.history.cost(&route) {
+                    return Some((cost, route));
                 } else {
                     domain_order
                         .iter()
@@ -213,10 +217,16 @@ impl Routing {
             candidates.swap(1, index);
         }
         let started = Instant::now();
+        let multiple_domains = domain_order.len() > 1;
         let attempt = |route: Route| {
             async move {
                 let begin = Instant::now();
-                match timeout(Duration::from_secs(8), self.connect_route(&route)).await {
+                let budget = match route.kind {
+                    Kind::WebSocket | Kind::H2 if multiple_domains => Duration::from_secs(3),
+                    Kind::WebSocket | Kind::H2 => Duration::from_secs(7),
+                    _ => Duration::from_secs(8),
+                };
+                match timeout(budget, self.connect_route(&route)).await {
                     Ok(Ok((upstream, session))) => {
                         self.metrics.connected(&route, begin.elapsed());
                         Ok(Selection {
@@ -227,7 +237,12 @@ impl Routing {
                         })
                     }
                     result => {
-                        self.metrics.failed(&route);
+                        if result.is_err() && matches!(route.kind, Kind::WebSocket | Kind::H2) {
+                            self.metrics
+                                .failed_with_delay(&route, Duration::from_secs(30));
+                        } else {
+                            self.metrics.failed(&route);
+                        }
                         self.stats.errors.fetch_add(1, Relaxed);
                         match result {
                             Ok(Err(error)) => Err(error),

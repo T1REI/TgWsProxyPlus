@@ -1,5 +1,8 @@
 export type Config = Record<string, string | number | boolean | string[]>;
 export interface Route {
+  test: boolean;
+  kib_s: number;
+  retry_secs: number;
   dc: number;
   media: boolean;
   kind: string;
@@ -13,6 +16,8 @@ export interface Route {
   down: number;
 }
 export interface State {
+  generation: number;
+  elapsed_ms: number;
   version: string;
   config: Config;
   ready: boolean;
@@ -87,7 +92,9 @@ export function subscribe(fn: (state: State) => void) {
   };
 }
 export const preview: State = {
-  version: "0.0.3",
+  generation: 0,
+  elapsed_ms: 0,
+  version: "0.0.4",
   ready: false,
   status: "Предпросмотр интерфейса",
   uptime: 0,

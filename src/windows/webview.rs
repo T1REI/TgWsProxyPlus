@@ -209,9 +209,9 @@ impl WebView {
             if let Ok(controller2) = controller.cast::<ICoreWebView2Controller2>() {
                 controller2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
                     A: 255,
-                    R: 13,
-                    G: 25,
-                    B: 29,
+                    R: 14,
+                    G: 14,
+                    B: 14,
                 })?;
             }
             let view = Self { controller, core };

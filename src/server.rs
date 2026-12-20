@@ -18,7 +18,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     sync::{Mutex, Semaphore},
     task::JoinSet,
@@ -27,6 +27,14 @@ use tokio::{
 use tokio_tungstenite::tungstenite::Message;
 
 pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<()> {
+    run_with_profile(config, None, shutdown).await
+}
+
+pub async fn run_with_profile(
+    config: Config,
+    profile: Option<&std::path::Path>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<()> {
     config.validate()?;
     let listener = TcpListener::bind((config.host.as_str(), config.port))
         .await
@@ -38,7 +46,36 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(
         })?;
     let network = Network::new(config.buf_kb * 1024)?;
     let routing = Routing::new(Arc::new(config), network, Arc::new(Stats::default()));
-    serve(listener, routing, shutdown).await
+    match profile {
+        Some(path) => serve_with_profile(listener, routing, path, shutdown).await,
+        None => serve(listener, routing, shutdown).await,
+    }
+}
+
+pub async fn serve_with_profile(
+    listener: TcpListener,
+    mut routing: Arc<Routing>,
+    profile: &std::path::Path,
+    shutdown: impl Future<Output = ()>,
+) -> Result<()> {
+    let mut name = profile.as_os_str().to_owned();
+    name.push(".routes.json");
+    let path = std::path::PathBuf::from(name);
+    let Some(router) = Arc::get_mut(&mut routing) else {
+        return serve(listener, routing, shutdown).await;
+    };
+    match crate::performance::History::load(&path, &router.config) {
+        Ok(history) => router.history = history,
+        Err(error) => {
+            log::warn!("route history ignored: {error}");
+            router.history = crate::performance::History::empty(&router.config)?;
+        }
+    }
+    let result = serve(listener, routing.clone(), shutdown).await;
+    if let Err(error) = routing.history.save(&path, &routing.metrics) {
+        log::warn!("cannot save route history: {error}");
+    }
+    result
 }
 
 pub async fn serve(
@@ -207,7 +244,7 @@ async fn handle_client(
     };
     let relay = crypto::relay_init(init.protocol, init.dc, init.media)?;
     let started = std::time::Instant::now();
-    let selected = routing.choose(&init).await?;
+    let (stream, selected) = select_while_connected(stream, routing.choose(&init)).await?;
     let stream = routing.metrics.observe(selected.route, stream, started);
     let _session = selected.session;
     match selected.upstream {
@@ -224,6 +261,21 @@ async fn handle_client(
                 routing.invalidate_h2(&lane).await;
             }
             result
+        }
+    }
+}
+
+async fn select_while_connected<T>(
+    stream: Stream,
+    selection: impl Future<Output = Result<T>>,
+) -> Result<(Stream, T)> {
+    let mut client = BufReader::with_capacity(1024, stream);
+    tokio::pin!(selection);
+    tokio::select! {
+        selected = &mut selection => Ok((client.into_inner(), selected?)),
+        data = client.fill_buf() => {
+            ensure!(!data?.is_empty(), "client disconnected during route selection");
+            Ok((Box::new(client), selection.await?))
         }
     }
 }
@@ -459,4 +511,37 @@ pub async fn diagnose(config: Config) -> Result<Vec<String>> {
         results.push("WebSocket without TLS is reachable. If TLS routes fail, you can explicitly enable no_secure in connection settings. MTProto stays encrypted; the extra TLS layer and H2 are disabled. Probes do not change settings or verify MTProto delivery.".into());
     }
     Ok(results)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn route_setup_stops_on_eof_and_preserves_early_payload() {
+        let (peer, stream) = tokio::io::duplex(64);
+        drop(peer);
+        let pending = std::future::pending::<Result<()>>();
+        assert!(
+            timeout(
+                Duration::from_secs(1),
+                select_while_connected(Box::new(stream), pending)
+            )
+            .await
+            .unwrap()
+            .is_err()
+        );
+
+        let (mut peer, stream) = tokio::io::duplex(64);
+        peer.write_all(b"early").await.unwrap();
+        let (mut client, ()) = select_while_connected(Box::new(stream), async {
+            tokio::task::yield_now().await;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let mut bytes = [0; 5];
+        client.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"early");
+    }
 }

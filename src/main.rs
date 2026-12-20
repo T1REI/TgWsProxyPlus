@@ -13,6 +13,7 @@ use tg_ws_proxy_plus::{
 mod windows;
 
 fn execute() -> Result<()> {
+    let started = std::time::Instant::now();
     #[cfg(all(windows, feature = "desktop"))]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--apply-update")) {
         let path = std::env::args_os().nth(2).context("missing update plan")?;
@@ -91,11 +92,19 @@ fn execute() -> Result<()> {
     )?;
     #[cfg(all(windows, feature = "desktop"))]
     if tray {
+        log::debug!(
+            "CLI, configuration and logging ready in {} ms",
+            started.elapsed().as_millis()
+        );
         return windows::run(config, path, first_run || args.settings, args.update_ready);
     }
     if tray {
         anyhow::bail!("native tray requires the Windows desktop build; use --console");
     }
+    log::debug!(
+        "Console initialization in {} ms",
+        started.elapsed().as_millis()
+    );
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -118,7 +127,7 @@ fn execute() -> Result<()> {
             return Ok(());
         }
         println!("{}", config.link());
-        server::run(config, shutdown_signal()).await
+        server::run_with_profile(config, Some(&path), shutdown_signal()).await
     })
 }
 

@@ -11,7 +11,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering::Relaxed},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     sync::{Mutex, Notify},
@@ -50,12 +50,24 @@ impl Bucket {
 }
 
 pub struct Pool {
+    worker_retry: Mutex<BTreeMap<String, Instant>>,
     buckets: Mutex<BTreeMap<Key, Bucket>>,
     config: Arc<Config>,
     network: Arc<Network>,
     stats: Arc<Stats>,
     fronting_first: AtomicBool,
     wake: Notify,
+}
+
+fn worker_cooldown(status: Option<u16>, now: SystemTime) -> Option<Duration> {
+    match status {
+        Some(429) => {
+            let seconds = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+            Some(Duration::from_secs(86400 - seconds % 86400))
+        }
+        Some(500..=599) | None => Some(Duration::from_secs(60)),
+        _ => None,
+    }
 }
 
 pub fn ws_domains(dc: u16, media: bool) -> Vec<String> {
@@ -71,6 +83,7 @@ pub fn ws_domains(dc: u16, media: bool) -> Vec<String> {
 impl Pool {
     pub fn new(config: Arc<Config>, network: Arc<Network>, stats: Arc<Stats>) -> Arc<Self> {
         Arc::new(Self {
+            worker_retry: Mutex::new(BTreeMap::new()),
             buckets: Mutex::new(BTreeMap::new()),
             config,
             network,
@@ -144,14 +157,47 @@ impl Pool {
                 let ip = crate::routing::dc_ip(dc, test)
                     .ok_or_else(|| anyhow::anyhow!("unsupported Worker DC"))?;
                 let path = format!("/apiws?dst={ip}&dc={dc}");
-                for domain in self.config.worker_domains() {
-                    match self
-                        .network
-                        .websocket(domain, domain, &path, !self.config.no_secure, false)
+                let workers = self.config.worker_domains();
+                let budget = Duration::from_secs(if workers.len() > 1 { 3 } else { 7 });
+                for domain in workers {
+                    if self
+                        .worker_retry
+                        .lock()
                         .await
+                        .get(domain)
+                        .is_some_and(|until| *until > Instant::now())
+                    {
+                        continue;
+                    }
+                    let setup = self.network.websocket(
+                        domain,
+                        domain,
+                        &path,
+                        !self.config.no_secure,
+                        false,
+                    );
+                    match tokio::time::timeout(budget, setup)
+                        .await
+                        .unwrap_or_else(|error| Err(error.into()))
                     {
                         Ok(socket) => return Ok(socket),
-                        Err(error) => log::debug!("Worker DC{dc}: {error}"),
+                        Err(error) => {
+                            use tokio_tungstenite::tungstenite::Error;
+                            let status = match error.downcast_ref::<Error>() {
+                                Some(Error::Http(response)) => Some(response.status().as_u16()),
+                                _ => None,
+                            };
+                            if let Some(delay) = worker_cooldown(status, SystemTime::now()) {
+                                let until = Instant::now() + delay;
+                                self.worker_retry
+                                    .lock()
+                                    .await
+                                    .entry(domain.clone())
+                                    .and_modify(|retry| *retry = (*retry).max(until))
+                                    .or_insert(until);
+                            }
+                            log::debug!("Worker DC{dc}: {error}");
+                        }
                     }
                 }
                 anyhow::bail!("Worker routes unavailable for DC{dc}")
@@ -247,6 +293,21 @@ impl Pool {
 mod tests {
     use super::*;
     use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
+
+    #[test]
+    fn worker_quota_resets_at_utc_midnight() {
+        let now = UNIX_EPOCH + Duration::from_secs(2 * 86400 - 9);
+        assert_eq!(
+            worker_cooldown(Some(429), now),
+            Some(Duration::from_secs(9))
+        );
+        assert_eq!(
+            worker_cooldown(Some(503), now),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(worker_cooldown(None, now), Some(Duration::from_secs(60)));
+        assert_eq!(worker_cooldown(Some(404), now), None);
+    }
 
     #[tokio::test]
     async fn ready_socket_is_available_while_another_connection_is_still_pending() {

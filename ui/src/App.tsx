@@ -1,4 +1,6 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useLayoutEffect, useRef, useState } from "preact/hooks";
+import Signal from "./Signal";
+import { Traffic, useTraffic, RouteTable } from "./Traffic";
 import type { ComponentChildren } from "preact";
 import {
   native,
@@ -11,10 +13,6 @@ import {
 
 type Page = "overview" | "connection" | "routes" | "diagnostics" | "settings";
 type IconName =
-  | "grid"
-  | "link"
-  | "sliders"
-  | "route"
   | "pulse"
   | "copy"
   | "refresh"
@@ -26,33 +24,6 @@ type IconName =
   | "square";
 function Icon({ name, size = 17 }: { name: IconName; size?: number }) {
   const paths: Record<IconName, ComponentChildren> = {
-    grid: (
-      <>
-        <rect x="3" y="3" width="7" height="7" rx="3" />
-        <rect x="14" y="3" width="7" height="7" rx="3" />
-        <rect x="3" y="14" width="7" height="7" rx="3" />
-        <rect x="14" y="14" width="7" height="7" rx="3" />
-      </>
-    ),
-    link: (
-      <>
-        <path d="M10 13l4-4m-6 7-1 1a4 4 0 0 1-6-6l4-4a4 4 0 0 1 6 0m5 1 1-1a4 4 0 0 1 6 6l-4 4a4 4 0 0 1-6 0" />
-      </>
-    ),
-    sliders: (
-      <>
-        <path d="M4 7h8m4 0h4M4 17h3m4 0h9" />
-        <circle cx="14" cy="7" r="2" />
-        <circle cx="9" cy="17" r="2" />
-      </>
-    ),
-    route: (
-      <>
-        <circle cx="6" cy="5" r="2" />
-        <circle cx="18" cy="19" r="2" />
-        <path d="M6 7v9a3 3 0 0 0 3 3h7M8 5h7a3 3 0 0 1 0 6H9" />
-      </>
-    ),
     pulse: <path d="M2 12h5l3-8 4 16 3-8h5" />,
     copy: (
       <>
@@ -101,9 +72,11 @@ function Icon({ name, size = 17 }: { name: IconName; size?: number }) {
 const bytes = (value = 0) =>
   value < 1024
     ? `${value} B`
-    : value < 1048576
-      ? `${(value / 1024).toFixed(1)} KiB`
-      : `${(value / 1048576).toFixed(1)} MiB`;
+    : value >= 1073741824
+      ? `${(value / 1073741824).toFixed(1)} GiB`
+      : value < 1048576
+        ? `${(value / 1024).toFixed(1)} KiB`
+        : `${(value / 1048576).toFixed(1)} MiB`;
 const duration = (value: number) =>
   `${Math.floor(value / 3600)
     .toString()
@@ -115,9 +88,11 @@ const duration = (value: number) =>
 
 export default function App() {
   const [state, setState] = useState<State>(preview);
+  const traffic = useTraffic(state);
   const [loaded, setLoaded] = useState(!native);
   const [draft, setDraft] = useState<Config>(preview.config);
   const [page, setPage] = useState<Page>("overview");
+  const [paused, setPaused] = useState(false);
   const [toast, setToast] = useState<{ text: string; error: boolean }>();
   const [busy, setBusy] = useState(false);
   const [secretVisible, setSecretVisible] = useState(false);
@@ -136,7 +111,7 @@ export default function App() {
       error ? 10000 : 4000,
     );
   };
-  useEffect(() => {
+  useLayoutEffect(() => {
     const accept = (next: State) => {
       const first = !initialized.current;
       initialized.current = true;
@@ -160,7 +135,7 @@ export default function App() {
       clearTimeout(toastTimer.current);
     };
   }, []);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const theme =
       draft.appearance === "auto"
         ? state.system_dark
@@ -246,19 +221,16 @@ export default function App() {
   const nav: {
     id: Page;
     label: string;
-    icon: IconName;
     description: string;
   }[] = [
     {
       id: "overview",
       label: t("Прокси", "Proxy"),
-      icon: "grid",
       description: "Telegram Desktop · MTProto",
     },
     {
       id: "connection",
       label: t("Подключение", "Connection"),
-      icon: "link",
       description: t(
         "Адрес и защита локального сервера",
         "Local server address and security",
@@ -267,7 +239,6 @@ export default function App() {
     {
       id: "routes",
       label: t("Маршруты", "Routes"),
-      icon: "route",
       description: t(
         "Транспорт и резервные пути",
         "Transport and fallback routes",
@@ -276,7 +247,6 @@ export default function App() {
     {
       id: "diagnostics",
       label: t("Диагностика", "Diagnostics"),
-      icon: "pulse",
       description: t(
         "Проверка доступных соединений",
         "Check available connections",
@@ -285,7 +255,6 @@ export default function App() {
     {
       id: "settings",
       label: t("Настройки", "Settings"),
-      icon: "sliders",
       description: t(
         "Оформление и работа приложения",
         "Appearance and application preferences",
@@ -303,7 +272,15 @@ export default function App() {
         onDblClick={() => void act("maximize")}
       >
         <div class="wordmark">
-          TgWsProxy<span>+</span>
+          <svg width="22" height="16" viewBox="0 0 22 16" aria-hidden="true">
+            <path
+              d="M1 2l6 6-6 6M10 8h12M16 2v12"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2.5"
+            />
+          </svg>
+          TgWsProxy+ <small>{state.version}</small>
         </div>
         <div class="window-actions">
           <button
@@ -328,43 +305,40 @@ export default function App() {
         </div>
       </header>
       <div class="workspace">
-        <aside class="sidebar">
-          <nav aria-label={t("Разделы", "Sections")}>
-            {nav.map((item, index) => (
-              <>
-                {(index === 0 || index === 3) && (
-                  <div class="nav-label">
-                    {index === 0
-                      ? t("Основное", "General")
-                      : t("Приложение", "Application")}
-                  </div>
-                )}
-                <button
-                  data-page={item.id}
-                  class={page === item.id ? "nav-item selected" : "nav-item"}
-                  aria-current={page === item.id ? "page" : undefined}
-                  onClick={() => setPage(item.id)}
-                >
-                  <Icon name={item.icon} size={17} />
-                  {item.label}
-                </button>
-              </>
-            ))}
-          </nav>
-          <div class="sidebar-bottom">
-            <span>
-              TgWsProxy+ <small>{state.version}</small>
-            </span>
-            <small>
-              {t("Время работы", "Uptime")}{" "}
-              <span class="mono">{duration(state.uptime)}</span>
-            </small>
-          </div>
-        </aside>
-        <main>
-          <div class="page-heading">
-            <h1>{nav.find((item) => item.id === page)?.label}</h1>
-            <p>{nav.find((item) => item.id === page)?.description}</p>
+        <nav aria-label={t("Разделы", "Sections")}>
+          {nav.map((item) => (
+            <button
+              key={item.id}
+              data-page={item.id}
+              aria-current={page === item.id ? "page" : undefined}
+              onClick={() => setPage(item.id)}
+            >
+              {item.label}
+            </button>
+          ))}
+        </nav>
+        <main key={page}>
+          <div
+            class={page === "overview" ? "overview-heading" : "page-heading"}
+          >
+            <div>
+              <h1>{nav.find((item) => item.id === page)?.label}</h1>
+              {page === "overview" && native && loaded && state.ready ? (
+                <p role="status">
+                  {t("Сервер запущен", "Server running")} ·{" "}
+                  <span class="mono">{duration(state.uptime)}</span>
+                </p>
+              ) : (
+                <p>{nav.find((item) => item.id === page)?.description}</p>
+              )}
+            </div>
+            {page === "overview" && loaded && (
+              <Signal
+                ru={ru}
+                paused={paused}
+                toggle={() => setPaused(!paused)}
+              />
+            )}
           </div>
           {!loaded && (
             <div class="notice">
@@ -391,47 +365,28 @@ export default function App() {
           {page === "overview" && (
             <>
               <section class="connection-details">
-                <div class="section-toolbar">
-                  <h2>{t("Подключение", "Connection")}</h2>
+                <div class="endpoint">
+                  <span class="mono" title={String(state.config.host)}>
+                    {loaded ? String(state.config.host) : "…"}
+                  </span>
+                  {loaded && (
+                    <span class="mono port">:{String(state.config.port)}</span>
+                  )}
                   <button
                     class="text-button"
-                    onClick={() => setPage("connection")}
+                    aria-label={t(
+                      "Скопировать ссылку прокси",
+                      "Copy proxy link",
+                    )}
+                    disabled={!native || !loaded}
+                    title={t("Скопировать ссылку прокси", "Copy proxy link")}
+                    onClick={() =>
+                      void act("copy", t("Ссылка скопирована", "Link copied"))
+                    }
                   >
-                    {t("Изменить", "Edit")}
+                    <Icon name="copy" size={16} />
+                    {t("Копировать ссылку", "Copy link")}
                   </button>
-                </div>
-                <div class="form-grid endpoint-fields">
-                  <label class="field">
-                    <span>{t("Адрес", "Address")}</span>
-                    <input readOnly value={String(state.config.host)} />
-                  </label>
-                  <label class="field">
-                    <span>{t("Порт", "Port")}</span>
-                    <input readOnly value={String(state.config.port)} />
-                  </label>
-                </div>
-                <div class="field">
-                  <span>{t("Ссылка подключения", "Connection link")}</span>
-                  <div class="endpoint">
-                    <span class="mono">
-                      tg://proxy?server={String(state.config.host)}&amp;port=
-                      {String(state.config.port)}&amp;secret=••••
-                    </span>
-                    <button
-                      class="text-button"
-                      aria-label={t(
-                        "Скопировать ссылку прокси",
-                        "Copy proxy link",
-                      )}
-                      disabled={!native}
-                      title={t("Скопировать ссылку прокси", "Copy proxy link")}
-                      onClick={() =>
-                        void act("copy", t("Ссылка скопирована", "Link copied"))
-                      }
-                    >
-                      <Icon name="copy" size={16} />
-                    </button>
-                  </div>
                 </div>
                 <div class="main-actions">
                   <button
@@ -449,26 +404,7 @@ export default function App() {
                   </button>
                 </div>
               </section>
-              <section
-                class="traffic-row panel"
-                aria-label={t("Статистика сеанса", "Session statistics")}
-              >
-                <div>
-                  <span>{t("Соединения", "Connections")}</span>
-                  <strong>
-                    {state.stats.active || 0}
-                    <small> / {String(state.config.max_connections)}</small>
-                  </strong>
-                </div>
-                <div>
-                  <span>{t("Получено", "Downloaded")}</span>
-                  <strong>{bytes(state.stats.down)}</strong>
-                </div>
-                <div>
-                  <span>{t("Отправлено", "Uploaded")}</span>
-                  <strong>{bytes(state.stats.up)}</strong>
-                </div>
-              </section>
+              <Traffic history={traffic} state={state} ru={ru} bytes={bytes} />
               <div class="utility-row">
                 <button
                   class="text-button"
@@ -492,12 +428,6 @@ export default function App() {
                   {t("Перезапустить", "Restart")}
                 </button>
               </div>
-              <p class="footnote">
-                {t(
-                  "Закрытие окна оставляет прокси работать в трее.",
-                  "Closing this window keeps the proxy running in the tray.",
-                )}
-              </p>
             </>
           )}
           {page === "connection" && (
@@ -581,7 +511,10 @@ export default function App() {
                 )}
                 {toggle(
                   "no_secure",
-                  t("Без TLS (WebSocket, порт 80)", "Without TLS (WebSocket, port 80)"),
+                  t(
+                    "Без TLS (WebSocket, порт 80)",
+                    "Without TLS (WebSocket, port 80)",
+                  ),
                   t(
                     "Для сетей, где TLS не проходит. MTProto остаётся зашифрованным; дополнительный TLS-слой и H2 отключаются.",
                     "For networks where TLS fails. MTProto stays encrypted; the extra TLS layer and H2 are disabled.",
@@ -656,55 +589,6 @@ export default function App() {
                     t("По одному домену на строку.", "One domain per line."),
                   )}
               </section>
-              <section class="panel">
-                <div class="panel-heading">
-                  <h3>{t("Наблюдаемые маршруты", "Observed routes")}</h3>
-                  <span class="dim">{state.routes.length}</span>
-                </div>
-                <div class="table-scroll">
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>DC / {t("транспорт", "transport")}</th>
-                        <th>{t("Соединения", "Connections")}</th>
-                        <th>{t("Подключение", "Connect time")}</th>
-                        <th>{t("Ошибки", "Errors")}</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {state.routes.map((route) => (
-                        <tr>
-                          <td>
-                            <strong>
-                              DC{route.dc} · {route.kind}
-                              {route.media ? " · media" : ""}
-                            </strong>
-                            <small class="mono route-endpoint">
-                              {route.endpoint}
-                            </small>
-                          </td>
-                          <td>{route.active}</td>
-                          <td>
-                            {route.successes ? `${route.connect_ms} ms` : "—"}
-                          </td>
-                          <td>{route.errors}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-                {!state.routes.length && (
-                  <div class="empty-state">
-                    <Icon name="route" size={24} />
-                    <span>
-                      {t(
-                        "Маршруты появятся после первых соединений",
-                        "Routes appear after the first connections",
-                      )}
-                    </span>
-                  </div>
-                )}
-              </section>
               <details class="panel advanced">
                 <summary>
                   {t(
@@ -743,6 +627,7 @@ export default function App() {
           )}
           {page === "diagnostics" && (
             <>
+              <RouteTable routes={state.routes} ru={ru} bytes={bytes} />
               <section class="panel form-panel">
                 <div class="section-title">
                   <h3>{t("Проверка соединения", "Connection check")}</h3>
